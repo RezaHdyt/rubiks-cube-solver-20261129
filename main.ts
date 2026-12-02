@@ -20,10 +20,10 @@ import { solveCube } from './solver.ts';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const PASS1_BUDGET = 12000000;
-const PASS2_POOL = 80000000;
+const PASS1_BUDGET = 11000000;
+const PASS2_POOL = 70000000;
 const PASS2_GRANT = 40000000;
-const PASS3_POOL = 40000000;
+const PASS3_POOL = 35000000;
 const PASS3_GRANT = 20000000;
 
 interface Answer {
