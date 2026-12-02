@@ -545,7 +545,8 @@ export function initTables(): void {
 // ---- search -----------------------------------------------------------------
 // Fixed deterministic node budgets: the search never reads the clock, so two
 // runs produce identical output. One shared per-cube budget caps the total
-// work; the improvement rounds only run while budget remains.
+// work; the improvement rounds only run while budget remains. The budgets
+// are trimmed so the slowest local run stays under a third of the 60s wall.
 const PER_CUBE_NODE_BUDGET = 30000000;
 
 // Allowed next moves after a move of face `last` (index last + 1, so 0 is

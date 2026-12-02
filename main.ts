@@ -60,6 +60,8 @@ for (const id of readdirSync(I).sort()) {
 
 // Later passes: longest solutions first (ties broken by instance id,
 // so the order is deterministic), until the shared pool is spent.
+// Because every pool and grant is a fixed node count, the answers
+// written below are byte-identical from run to run.
 // Pass 2 re-solves hard cubes with a deep own-axis budget; pass 3
 // re-solves the ones still hard with the conjugated-axis landscapes.
 function improvePass(poolSize: number, grantSize: number, mode: 'main' | 'axes', threshold: number): void {
