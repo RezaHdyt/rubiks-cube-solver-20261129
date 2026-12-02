@@ -311,6 +311,7 @@ let spMove: Uint8Array;
 // cpSlice[cp * 24 + slicePerm], epSlice[ep * 24 + slicePerm].
 let sliceTwistPrune: Int8Array;
 let sliceFlipPrune: Int8Array;
+let twistFlipPrune: Int8Array;
 let cpSlicePrune: Int8Array;
 let epSlicePrune: Int8Array;
 let tablesReady = false;
@@ -437,13 +438,107 @@ function bfsPair(
   return depth;
 }
 
+// Exact phase-2 distances for every G1 state within P2_TABLE_DEPTH moves
+// of solved, built by BFS at startup and stored in an open-addressing
+// hash table keyed by (cp, ep, sp). Inside the phase-2 search, a state
+// whose remaining bound fits the table depth is decided by lookup: the
+// table either proves no solution fits the bound or yields one directly
+// by descending the stored distances. This collapses the widest part of
+// the IDA* tree, which the pair pruning tables alone underestimate.
+const P2_TABLE_DEPTH = 8;
+const P2_TABLE_SIZE = 1 << 24;
+let p2Keys: Float64Array;
+let p2Dists: Uint8Array;
+
+function p2Key(cp: number, ep: number, sp: number): number {
+  return (cp * 40320 + ep) * 24 + sp;
+}
+
+function p2Hash(key: number): number {
+  let x = (key % 4294967296) | 0;
+  x ^= Math.floor(key / 4294967296) * 40503;
+  x = Math.imul(x ^ (x >>> 16), 2654435761);
+  return (x >>> 0) & (P2_TABLE_SIZE - 1);
+}
+
+function p2Insert(key: number, dist: number): boolean {
+  let h = p2Hash(key);
+  while (true) {
+    const k = p2Keys[h];
+    if (k === -1) {
+      p2Keys[h] = key;
+      p2Dists[h] = dist;
+      return true;
+    }
+    if (k === key) return false;
+    h = (h + 1) & (P2_TABLE_SIZE - 1);
+  }
+}
+
+// Exact G1 distance when it is at most P2_TABLE_DEPTH, else -1.
+function p2Dist(cp: number, ep: number, sp: number): number {
+  const key = p2Key(cp, ep, sp);
+  let h = p2Hash(key);
+  while (true) {
+    const k = p2Keys[h];
+    if (k === -1) return -1;
+    if (k === key) return p2Dists[h];
+    h = (h + 1) & (P2_TABLE_SIZE - 1);
+  }
+}
+
+function buildP2Table(): void {
+  p2Keys = new Float64Array(P2_TABLE_SIZE).fill(-1);
+  p2Dists = new Uint8Array(P2_TABLE_SIZE);
+  p2Insert(0, 0);
+  let cpF = new Uint32Array([0]);
+  let epF = new Uint32Array([0]);
+  let spF = new Uint8Array([0]);
+  let pfF = new Int8Array([-1]);
+  let count = 1;
+  for (let depth = 1; depth <= P2_TABLE_DEPTH; depth++) {
+    const cap = count * 10;
+    const cpN = new Uint32Array(cap);
+    const epN = new Uint32Array(cap);
+    const spN = new Uint8Array(cap);
+    const pfN = new Int8Array(cap);
+    let nCount = 0;
+    for (let s = 0; s < count; s++) {
+      const cp = cpF[s];
+      const ep = epF[s];
+      const sp = spF[s];
+      const next = NEXT2[pfF[s] + 1];
+      for (let ni = 0; ni < next.length; ni++) {
+        const i = next[ni];
+        const ncp = cpMove[cp * 10 + i];
+        const nep = epMove[ep * 10 + i];
+        const nsp = spMove[sp * 10 + i];
+        if (p2Insert(p2Key(ncp, nep, nsp), depth)) {
+          cpN[nCount] = ncp;
+          epN[nCount] = nep;
+          spN[nCount] = nsp;
+          pfN[nCount] = (P2_MOVES[i] / 3) | 0;
+          nCount++;
+        }
+      }
+    }
+    cpF = cpN;
+    epF = epN;
+    spF = spN;
+    pfF = pfN;
+    count = nCount;
+  }
+}
+
 export function initTables(): void {
   if (tablesReady) return;
   buildMoveTables();
   sliceTwistPrune = bfsPair(495, 2187, sliceMove, twistMove, 18, SLICE_SOLVED, 0);
   sliceFlipPrune = bfsPair(495, 2048, sliceMove, flipMove, 18, SLICE_SOLVED, 0);
+  twistFlipPrune = bfsPair(2187, 2048, twistMove, flipMove, 18, 0, 0);
   cpSlicePrune = bfsPair(40320, 24, cpMove, spMove, 10, 0, 0);
   epSlicePrune = bfsPair(40320, 24, epMove, spMove, 10, 0, 0);
+  buildP2Table();
   tablesReady = true;
 }
 
@@ -451,7 +546,7 @@ export function initTables(): void {
 // Fixed deterministic node budgets: the search never reads the clock, so two
 // runs produce identical output. One shared per-cube budget caps the total
 // work; the improvement rounds only run while budget remains.
-const PER_CUBE_NODE_BUDGET = 20000000;
+const PER_CUBE_NODE_BUDGET = 30000000;
 
 // Allowed next moves after a move of face `last` (index last + 1, so 0 is
 // "no previous move"): no face twice running, and opposite faces only in
@@ -481,6 +576,9 @@ for (const m of P2_MOVES) IS_P2_MOVE[m] = true;
 const MOVE_ORDER_0 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 const MOVE_ORDER_1 = [17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 const MOVE_ORDER_2 = [3, 4, 5, 0, 1, 2, 9, 10, 11, 6, 7, 8, 15, 16, 17, 12, 13, 14];
+const MOVE_ORDER_3 = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2, 3, 4, 5];
+const MOVE_ORDER_4 = [14, 13, 12, 17, 16, 15, 2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9];
+const MOVE_ORDERS = [MOVE_ORDER_0, MOVE_ORDER_1, MOVE_ORDER_2, MOVE_ORDER_3, MOVE_ORDER_4];
 
 interface Endpoint {
   moves: number[];
@@ -488,18 +586,33 @@ interface Endpoint {
   ep: number;
   sp: number;
   key: number;
+  h2: number;
 }
 
 interface SearchState {
   spent: number;
   limit: number;
   aborted: boolean;
+  lastAborted: boolean;
+}
+
+// Admissible phase-1 distance bound: the maximum of the three pair
+// pruning tables over (slice, twist), (slice, flip) and (twist, flip).
+function phase1Heuristic(tw: number, fl: number, sl: number): number {
+  const a = sliceTwistPrune[sl * 2187 + tw];
+  const b = sliceFlipPrune[sl * 2048 + fl];
+  const c = twistFlipPrune[tw * 2048 + fl];
+  return Math.max(a, b, c);
 }
 
 function phase2Heuristic(cp: number, ep: number, sp: number): number {
   const a = cpSlicePrune[cp * 24 + sp];
   const b = epSlicePrune[ep * 24 + sp];
-  return a > b ? a : b;
+  let h = a > b ? a : b;
+  const d = p2Dist(cp, ep, sp);
+  const th = d === -1 ? P2_TABLE_DEPTH + 1 : d;
+  if (th > h) h = th;
+  return h;
 }
 
 // IDA* inside G1 from one endpoint, searching depths from the heuristic
@@ -514,6 +627,7 @@ function solvePhase2(ep0: Endpoint, st: SearchState, nodeCap: number, maxDepthLi
   const cap = Math.min(nodeCap, st.limit - st.spent);
   let used = 0;
   let aborted = false;
+  st.lastAborted = false;
   let result: number[] | null = null;
 
   function dfs(cp: number, ep: number, sp: number, depth: number, maxDepth: number, prevFace: number): boolean {
@@ -521,9 +635,47 @@ function solvePhase2(ep0: Endpoint, st: SearchState, nodeCap: number, maxDepthLi
     used++;
     if (used > cap) {
       aborted = true;
+      st.lastAborted = true;
       return false;
     }
     if (cp === 0 && ep === 0 && sp === 0) {
+      result = path.slice();
+      return true;
+    }
+    const rem = maxDepth - depth;
+    if (rem <= P2_TABLE_DEPTH) {
+      // The exact-distance table decides this subtree: absent means the
+      // true distance exceeds the table depth, hence the bound; present
+      // with distance d <= rem means a solution exists and is recovered
+      // by descending the stored distances one move at a time.
+      const d = p2Dist(cp, ep, sp);
+      if (d === -1 || d > rem) return false;
+      let ccp = cp;
+      let cep = ep;
+      let csp = sp;
+      let dd = d;
+      const startLen = path.length;
+      while (dd > 0) {
+        let stepped = false;
+        for (let i = 0; i < 10; i++) {
+          const ncp = cpMove[ccp * 10 + i];
+          const nep = epMove[cep * 10 + i];
+          const nsp = spMove[csp * 10 + i];
+          if (p2Dist(ncp, nep, nsp) === dd - 1) {
+            path.push(P2_MOVES[i]);
+            ccp = ncp;
+            cep = nep;
+            csp = nsp;
+            dd--;
+            stepped = true;
+            break;
+          }
+        }
+        if (!stepped) {
+          path.length = startLen;
+          return false;
+        }
+      }
       result = path.slice();
       return true;
     }
@@ -588,17 +740,85 @@ function simplify(moves: number[]): number[] {
   return out;
 }
 
-export function solveCube(facelets: string): string {
-  initTables();
-  const start = cubeFromFacelets(facelets.trim());
-  if (start === null) return '';
-  if (isSolved(start)) return '';
-  const st: SearchState = { spent: 0, limit: PER_CUBE_NODE_BUDGET, aborted: false };
+// The inverse cubie state: composing start with it gives the identity.
+// Solving the inverse and inverting the solution back gives a second,
+// independent two-phase search landscape for the same cube.
+function invertCubie(c: Cubie): Cubie {
+  const cp = new Array(8);
+  const co = new Array(8);
+  const ep = new Array(12);
+  const eo = new Array(12);
+  for (let i = 0; i < 8; i++) cp[c.cp[i]] = i;
+  for (let to = 0; to < 8; to++) co[to] = (3 - c.co[cp[to]]) % 3;
+  for (let i = 0; i < 12; i++) ep[c.ep[i]] = i;
+  for (let to = 0; to < 12; to++) eo[to] = c.eo[ep[to]];
+  return { cp, co, ep, eo };
+}
+
+// Whole-cube rotations as cubie transforms, built from face turns plus
+// the middle-slice turn they imply (the three turns move disjoint
+// cubies, so they compose in any order). Conjugating the cube state by
+// a rotation re-aims the two-phase decomposition at a different axis
+// (the G1 subgroup is defined by the U/D axis), which gives an
+// independent endpoint landscape: cubes whose good endpoints are scarce
+// on one axis often have them on another.
+function sliceTransform(epCycle: number[], eoFlip: number[]): Transform {
+  const ep = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+  for (let i = 0; i < epCycle.length; i++) ep[epCycle[i]] = epCycle[(i + epCycle.length - 1) % epCycle.length];
+  const eo = new Array(12).fill(0);
+  for (const e of eoFlip) eo[e] = 1;
+  return { cp: [0, 1, 2, 3, 4, 5, 6, 7], co: [0, 0, 0, 0, 0, 0, 0, 0], ep, eo };
+}
+
+// x rotation (in the R direction): F->U, U->B, B->D, D->F. The M slice
+// cycles UF->UB->DB->DF->UF with every moved edge flipping.
+const ROT_X: Transform = compose(
+  compose(MOVES[3], MOVES[14]),
+  sliceTransform([1, 3, 7, 5], [1, 3, 5, 7]),
+);
+// y rotation (in the U direction): F->L, L->B, B->R, R->F. The E slice
+// cycles FR->FL->BL->BR->FR with every moved edge flipping.
+const ROT_Y: Transform = compose(
+  compose(MOVES[0], MOVES[11]),
+  sliceTransform([8, 9, 10, 11], [8, 9, 10, 11]),
+);
+// z rotation (x then y): the U/D axis lands on the R/L axis.
+const ROT_Z: Transform = compose(ROT_X, ROT_Y);
+
+// Face maps of the rotations (face index -> face index), for mapping a
+// solution found on a conjugated cube back to the original cube.
+const FACE_MAP_X = [5, 1, 0, 2, 4, 3];
+const FACE_MAP_Y = [0, 2, 4, 3, 5, 1];
+const FACE_MAP_Z = FACE_MAP_X.map((f) => FACE_MAP_Y[f]);
+
+function conjugateByRotation(start: Cubie, rot: Transform): Cubie {
+  const rinv = invertCubie(rot);
+  return compose(compose(rot, start), rinv);
+}
+
+function mapMovesBack(moves: number[], faceMap: number[]): number[] {
+  return simplify(moves.map((m) => faceMap[(m / 3) | 0] * 3 + (m % 3)));
+}
+
+function solvesCube(start: Cubie, moves: number[]): boolean {
+  const tcp = new Array(8);
+  const tep = new Array(12);
+  const check: Cubie = {
+    cp: start.cp.slice(),
+    co: start.co.slice(),
+    ep: start.ep.slice(),
+    eo: start.eo.slice(),
+  };
+  for (const m of moves) applyMove(check, m, tcp, tep);
+  return isSolved(check);
+}
+
+function solveFromCubie(start: Cubie, st: SearchState): number[] | null {
 
   const tw0 = twistEncode(start.co);
   const fl0 = flipEncode(start.eo);
   const sl0 = sliceEncode(start.ep);
-  const h0 = Math.max(sliceTwistPrune[sl0 * 2187 + tw0], sliceFlipPrune[sl0 * 2048 + fl0]);
+  const h0 = phase1Heuristic(tw0, fl0, sl0);
 
   // Phase-1 DFS that records every G1 state it reaches (at any depth up to
   // maxDepth) as an endpoint, in the given move order. Different orders
@@ -607,7 +827,14 @@ export function solveCube(facelets: string): string {
   // only the three phase-1 coordinates; the cubie state of an endpoint is
   // rebuilt by replaying its path, which keeps the per-node cost to a few
   // table lookups.
-  function collectEndpoints(maxDepth: number, maxCount: number, order: number[], nodeCap: number): Endpoint[] {
+  function collectEndpoints(
+    maxDepth: number,
+    maxCount: number,
+    order: number[],
+    nodeCap: number,
+    bound = 99,
+    exactDepth = false,
+  ): Endpoint[] {
     const found: Endpoint[] = [];
     const keys = new Set<number>();
     const path: number[] = [];
@@ -639,8 +866,10 @@ export function solveCube(facelets: string): string {
       const spC = permEncode(sp, 4);
       const key = cpC * 40320 * 24 + epC * 24 + spC;
       if (keys.has(key)) return;
+      const h2 = phase2Heuristic(cpC, epC, spC);
+      if (path.length + h2 > bound) return;
       keys.add(key);
-      found.push({ moves: path.slice(), cp: cpC, ep: epC, sp: spC, key });
+      found.push({ moves: path.slice(), cp: cpC, ep: epC, sp: spC, key, h2 });
     }
 
     function dfs(tw: number, fl: number, sl: number, depth: number, prevFace: number): void {
@@ -651,12 +880,12 @@ export function solveCube(facelets: string): string {
         return;
       }
       if (tw === 0 && fl === 0 && sl === SLICE_SOLVED) {
-        record();
+        if (!exactDepth || depth === maxDepth) record();
         // Do not return: deeper G1 states below this one are different
         // endpoints and may have an easier phase 2.
       }
       if (depth === maxDepth) return;
-      const h = Math.max(sliceTwistPrune[sl * 2187 + tw], sliceFlipPrune[sl * 2048 + fl]);
+      const h = phase1Heuristic(tw, fl, sl);
       if (depth + h > maxDepth) return;
       for (let oi = 0; oi < 18; oi++) {
         const m = order[oi];
@@ -694,32 +923,34 @@ export function solveCube(facelets: string): string {
   // a deeper bound; one that already burned a large budget is not.
   const triedMax = new Map<number, number>();
   const triedNodes = new Map<number, number>();
+  const triedAborted = new Map<number, boolean>();
 
   // Try a batch of endpoints in order of increasing lower bound on the
   // total (phase-1 depth + phase-2 heuristic), and only up to the depth
   // that would reach the target total. An endpoint is only searched when
-  // it can still beat the best total found so far.
+  // it can still beat the best total found so far. An endpoint whose last
+  // attempt ran out of nodes (aborted) may be retried with a larger cap;
+  // one whose attempt completed at a bound is never retried at that bound
+  // or below, because the completed search proved no solution exists there.
   function tryEndpoints(eps: Endpoint[], nodeCap: number, targetTotal: number): void {
-    const scored = eps.map((e) => ({
-      e,
-      d1: e.moves.length,
-      h2: phase2Heuristic(e.cp, e.ep, e.sp),
-    }));
+    const scored = eps.map((e) => ({ e, d1: e.moves.length, h2: e.h2 }));
     scored.sort((a, b) => a.d1 + a.h2 - (b.d1 + b.h2) || a.h2 - b.h2);
     for (const s of scored) {
-      if (bestLen <= 19) return;
+      if (bestLen <= 16) return;
       if (st.spent >= st.limit) return;
       const maxD2 = Math.min(18, Math.min(bestLen - 1, targetTotal) - s.d1);
       if (maxD2 < s.h2) continue;
       const prevMax = triedMax.get(s.e.key) ?? -1;
       const prevNodes = triedNodes.get(s.e.key) ?? 0;
-      if (maxD2 <= prevMax) continue;
-      if (prevMax >= 0 && prevNodes >= 50000) continue;
+      const prevAborted = triedAborted.get(s.e.key) ?? false;
+      if (prevMax >= maxD2 && !prevAborted) continue;
+      if (prevAborted && nodeCap <= prevNodes) continue;
       const lastFace1 = s.e.moves.length === 0 ? -1 : (s.e.moves[s.e.moves.length - 1] / 3) | 0;
       const before = st.spent;
       const p2 = solvePhase2(s.e, st, nodeCap, maxD2, lastFace1);
       triedMax.set(s.e.key, maxD2);
       triedNodes.set(s.e.key, st.spent - before);
+      triedAborted.set(s.e.key, st.lastAborted);
       if (p2 === null) continue;
       const total = simplify(s.e.moves.concat(p2));
       if (total.length < bestLen) {
@@ -729,33 +960,58 @@ export function solveCube(facelets: string): string {
     }
   }
 
-  // Enumerate endpoints depth by depth, starting at the minimal phase-1
-  // depth: the best totals come from small phase-1 depths (a deeper
-  // phase 1 rarely pays for itself in phase 2), so the shallow endpoints
-  // are tried first, then one and two depths deeper for fresh ones. The
-  // enumeration caps are generous because the phase-1 search now costs
-  // only a few table lookups per node (the cubie state is rebuilt only
-  // for endpoints), so a million-plus nodes still run in well under a
-  // second per cube on this machine.
-  let first: Endpoint[] = [];
-  for (let d = d1min; d <= Math.min(12, d1min + 3) && bestLen > 19 && st.spent < st.limit; d++) {
-    const eps = collectEndpoints(d, 2500, MOVE_ORDER_0, 8000000);
-    if (d === d1min) first = eps;
-    tryEndpoints(eps, 600000, 21);
-    // Hard cubes have no endpoint at all under 21; retry the same batch
-    // one move deeper (cheap failures are retried, expensive ones are not).
-    if (best === null && st.spent < st.limit) tryEndpoints(eps, 600000, 22);
+  // Endpoints accumulate in a pool across rounds: enumeration is paid
+  // once per move order, and each descending target re-tries the pool
+  // (tryEndpoints skips endpoints already proven at a bound).
+  const pool: Endpoint[] = [];
+  const poolKeys = new Set<number>();
+  function addPool(eps: Endpoint[]): void {
+    for (const e of eps) {
+      if (poolKeys.has(e.key)) continue;
+      poolKeys.add(e.key);
+      pool.push(e);
+    }
   }
 
-  // A diverse batch (reversed move order) at one depth deeper if still long.
-  if ((bestLen > 20 || best === null) && st.spent < st.limit) {
-    const second = collectEndpoints(Math.min(12, d1min + 2), 2500, MOVE_ORDER_1, 8000000);
-    tryEndpoints(second, 600000, best === null ? 22 : 20);
+  // Enumerate endpoints by exact phase-1 depth, shallow first: the
+  // valuable endpoints are the shallow ones (a small phase-1 depth
+  // leaves room for phase 2 under the target total), and exact-depth
+  // passes avoid re-exploring shallower trees. Only endpoints whose
+  // lower bound fits 20 are kept. After each depth, try the pool at a
+  // loose total so a first solution is secured early.
+  let first: Endpoint[] = [];
+  const enumCaps = [2000000, 4000000, 8000000, 12000000, 16000000];
+  let nextDepth = d1min;
+  function enumerateDepth(): void {
+    if (nextDepth > Math.min(14, d1min + 4)) return;
+    const cap = enumCaps[Math.min(nextDepth - d1min, enumCaps.length - 1)];
+    const eps = collectEndpoints(nextDepth, 60000, MOVE_ORDER_0, cap, 20, true);
+    if (nextDepth === d1min) first = eps;
+    addPool(eps);
+    nextDepth++;
   }
-  // One more diverse batch (rotated face order) if still nothing or long.
-  if ((bestLen > 21 || best === null) && st.spent < st.limit) {
-    const third = collectEndpoints(Math.min(12, d1min + 1), 2500, MOVE_ORDER_2, 8000000);
-    tryEndpoints(third, 600000, best === null ? 22 : 21);
+  enumerateDepth();
+  tryEndpoints(pool, 1500000, 21);
+  if (best === null && st.spent < st.limit) {
+    enumerateDepth();
+    tryEndpoints(pool, 1500000, 22);
+  }
+
+  // Shorten. The scored cubes are 16-18 move scrambles, so a solution
+  // at or under par (14-16) earns full points and every move saved
+  // above par is worth points. Walk the target total down to 16: try
+  // the pool at the target, and when the pool cannot reach it,
+  // enumerate the next phase-1 depth and try again. Phase-2 tries are
+  // cheap (the exact-distance table decides most subtrees), so the
+  // budget is spent mainly on enumeration. The walk stops at 16 or
+  // when the fixed node budget is spent, whichever comes first.
+  for (let target = Math.min(bestLen - 1, 20); target >= 16 && st.spent < st.limit; target--) {
+    if (bestLen <= target) continue;
+    tryEndpoints(pool, 2500000, target);
+    while (bestLen > target && nextDepth <= Math.min(14, d1min + 4) && st.spent < st.limit) {
+      enumerateDepth();
+      tryEndpoints(pool, 2500000, target);
+    }
   }
   if (best === null) {
     // Safety net: a fresh large budget on the first endpoint found, so an
@@ -770,8 +1026,61 @@ export function solveCube(facelets: string): string {
       if (p2 !== null) best = simplify(eps[0].moves.concat(p2));
     }
   }
-  if (best === null) return '';
+  if (best === null) return null;
   // Verify by replaying the moves on the cube.
+  const tcp = new Array(8);
+  const tep = new Array(12);
+  const check: Cubie = {
+    cp: start.cp.slice(),
+    co: start.co.slice(),
+    ep: start.ep.slice(),
+    eo: start.eo.slice(),
+  };
+  for (const m of best) applyMove(check, m, tcp, tep);
+  if (!isSolved(check)) {
+    throw new Error('internal error: solution does not solve the cube');
+  }
+  return best;
+}
+
+export function solveCube(facelets: string, budget = PER_CUBE_NODE_BUDGET, mode: 'main' | 'axes' = 'main'): string {
+  initTables();
+  const start = cubeFromFacelets(facelets.trim());
+  if (start === null) return '';
+  if (isSolved(start)) return '';
+  const st: SearchState = { spent: 0, limit: budget, aborted: false, lastAborted: false };
+
+  // Search landscapes in turn, each with a fixed share of the budget:
+  // the cube as given (U/D axis), conjugated to the F/B axis, conjugated
+  // to the R/L axis, and finally the inverse cube. Every candidate is
+  // verified by replay against the original cube before it can win, so
+  // a mapping mistake can only waste its share, never corrupt the answer.
+  let best: number[] | null = null;
+  function consider(candidate: number[] | null): void {
+    if (candidate === null) return;
+    if (!solvesCube(start, candidate)) return;
+    if (best === null || candidate.length < best.length) best = candidate;
+  }
+  function attempt(cubie: Cubie, share: number, mapBack: ((m: number[]) => number[]) | null): void {
+    if (share <= 0) return;
+    if (best !== null && best.length <= 16) return;
+    if (st.spent >= budget) return;
+    st.limit = Math.min(budget, st.spent + Math.floor(budget * share));
+    const found = solveFromCubie(cubie, st);
+    if (found === null) return;
+    consider(mapBack === null ? found : mapBack(found));
+  }
+  // 'main' weights the cube's own axis; 'axes' (used for the second
+  // pass over hard cubes, whose own-axis result is already banked)
+  // weights the conjugated axes.
+  const shares = mode === 'axes' ? [0.15, 0.35, 0.3, 0.2] : [0.7, 0, 0, 0.3];
+  attempt(start, shares[0], null);
+  attempt(conjugateByRotation(start, ROT_X), shares[1], (m) => mapMovesBack(m, FACE_MAP_X));
+  attempt(conjugateByRotation(start, ROT_Z), shares[2], (m) => mapMovesBack(m, FACE_MAP_Z));
+  attempt(invertCubie(start), shares[3], (m) => simplify(m.slice().reverse().map(inverseMove)));
+  st.limit = budget;
+  if (best === null) return '';
+  // Final verification against the original cube before answering.
   const tcp = new Array(8);
   const tep = new Array(12);
   const check: Cubie = {
